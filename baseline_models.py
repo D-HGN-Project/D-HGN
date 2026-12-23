@@ -327,10 +327,11 @@ class STGCNClassifier(nn.Module):
     """
     ST-GCN: 同时在时间和空间维度卷积
     """
-    def __init__(self, num_rois=90, in_channels=90, hidden_dim=64, num_classes=2, num_windows=71):
+    def __init__(self, num_rois=90, in_channels=None, hidden_dim=64, num_classes=2, num_windows=71):
         super(STGCNClassifier, self).__init__()
-        
-        self.block1 = STGCNBlock(in_channels, hidden_dim, num_rois)
+        if in_channels is not None and in_channels != num_rois:
+            raise ValueError("ST-GCN requires one input channel per ROI")
+        self.block1 = STGCNBlock(num_rois, hidden_dim, num_rois)
         self.block2 = STGCNBlock(hidden_dim, hidden_dim*2, num_rois, stride=2)
         self.block3 = STGCNBlock(hidden_dim*2, hidden_dim*4, num_rois, stride=2)
         
@@ -392,7 +393,6 @@ class DiffPoolClassifier(nn.Module):
             adj = dynamic_fc
         
         x = adj.clone()
-        mask = torch.ones(x.size(0), 90).to(x.device)
         
         # Layer 1
         z = F.relu(self.gnn1_embed(x, adj))
@@ -613,21 +613,17 @@ class GRUClassifier(nn.Module):
         
         
 def create_baseline_model(model_name, config=None):
-    name = model_name.lower()
-    if name == 'mlp': return MLPClassifier()
-    if name == 'brainnetcnn': return BrainNetCNN()
-    if name == 'gcn': return GCNClassifier()
-    if name == 'lstm': return LSTMClassifier()
-    if name == 'transformer': return TransformerClassifier()
-    if name == 'gat': return GATClassifier()
-    if name == 'stgcn': return STGCNClassifier()
-    if name == 'diffpool': return DiffPoolClassifier()
-    if name == 'tcn': return TCNClassifier()
-    if name == 'graphsage': return GraphSAGEClassifier()
-    if name == 'gin': return GINClassifier()
-    if name == 'bilstm': return BiLSTMClassifier()
-    if name == 'gru': return GRUClassifier()
-    return None
+    constructors = {
+        'mlp': MLPClassifier, 'brainnetcnn': BrainNetCNN, 'gcn': GCNClassifier,
+        'lstm': LSTMClassifier, 'transformer': TransformerClassifier, 'gat': GATClassifier,
+        'stgcn': STGCNClassifier, 'diffpool': DiffPoolClassifier, 'tcn': TCNClassifier,
+        'graphsage': GraphSAGEClassifier, 'gin': GINClassifier,
+        'bilstm': BiLSTMClassifier, 'gru': GRUClassifier,
+    }
+    constructor = constructors.get(model_name.lower())
+    if constructor is None:
+        return None
+    return constructor(num_rois=(config or {}).get('num_rois', 90))
     
 if __name__ == "__main__":
     # Test SOTA Models

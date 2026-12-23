@@ -20,7 +20,15 @@ METRICS = ("Accuracy", "Sensitivity", "Specificity", "Precision", "F1", "AUC")
 def training_parser(description, checkpoint_root):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--data_root", default="./data")
+    parser.add_argument("--reference_root", type=Path,
+                        help="Require identical per-group subject order to these reference CSVs")
     parser.add_argument("--groups", nargs=2, default=["EMCI", "CN"])
+    parser.add_argument("--num_rois", type=int, choices=(90, 200), default=90)
+    parser.add_argument("--num_timepoints", type=int, default=130)
+    parser.add_argument("--window_size", type=int, default=60, help="Window length in TRs")
+    parser.add_argument("--stride", type=int, default=1, help="Window step in TRs")
+    parser.add_argument("--bold", action="store_true",
+                        help="Derive dFC from regional BOLD arrays instead of Fisher-z MAT files")
     parser.add_argument("--delta", type=float, help="Positive dFC denominator offset (or DHGN_DELTA)")
     parser.add_argument("--clip", type=float, help="Positive post-standardization limit (or DHGN_CLIP)")
     parser.add_argument("--expect_adni_counts", action="store_true",
@@ -40,6 +48,20 @@ def training_parser(description, checkpoint_root):
     return parser
 
 
+def output_path(args, root):
+    """Keep the original AAL90 checkpoint paths for the default protocol."""
+    path = Path(root) / "_vs_".join(args.groups)
+    if (args.num_rois, args.num_timepoints, args.window_size, args.stride) != (90, 130, 60, 1):
+        path /= f"roi{args.num_rois}_t{args.num_timepoints}_w{args.window_size}_s{args.stride}"
+    if getattr(args, "top_k", 10) != 10:
+        path /= f"k{args.top_k}"
+    if args.bold:
+        path /= "bold"
+    if args.split_seed != 123 or args.n_folds != 5:
+        path /= f"split{args.split_seed}_{args.n_folds}fold"
+    return path
+
+
 def prepare(args):
     if set(args.groups) not in ({"CN", "EMCI"}, {"CN", "AD"}):
         raise ValueError("Choose CN and exactly one positive group (EMCI or AD)")
@@ -52,10 +74,15 @@ def prepare(args):
     if not math.isfinite(args.lr) or args.lr <= 0 or not math.isfinite(args.wd) or args.wd < 0:
         raise ValueError("Invalid learning rate or weight decay")
 
-    loader = DHGNDataLoader(args.data_root, delta=args.delta, clip=args.clip)
+    loader = DHGNDataLoader(
+        args.data_root, delta=args.delta, clip=args.clip, num_rois=args.num_rois,
+        num_timepoints=args.num_timepoints, window_size=args.window_size,
+        stride=args.stride, bold=args.bold,
+    )
     expected = {"CN": 114, "EMCI": 104} if args.expect_adni_counts else None
     dynamic, sc, labels, _ = loader.load_all_data(
-        groups=args.groups, use_sc=True, expected_counts=expected
+        groups=args.groups, use_sc=True, expected_counts=expected,
+        reference_root=args.reference_root,
     )
     args.delta, args.clip = loader.delta, loader.clip
     if np.bincount(labels, minlength=2).min() < args.n_folds:
@@ -93,6 +120,11 @@ def learning_rate(epoch, epochs, peak):
 
 @torch.no_grad()
 def positive_scores(task, model, indices):
+    if hasattr(task, "fit_estimator"):
+        scores = task.positive_probabilities(model, indices)
+        if scores.shape != (len(indices),) or not np.isfinite(scores).all():
+            raise ValueError("Expected one finite score per participant")
+        return scores
     model.eval()
     logits = task.predict(model, indices)
     if logits.shape != (len(indices), 2) or not torch.isfinite(logits).all():
@@ -103,8 +135,11 @@ def positive_scores(task, model, indices):
 def classification_metrics(labels, scores):
     """One confusion matrix at a fixed threshold. AUC uses unrounded scores."""
     tn, fp, fn, tp = confusion_matrix(labels, scores >= 0.50, labels=[0, 1]).ravel()
+    positives, negatives = scores[labels == 1, None], scores[labels == 0]
     return {
         "TN": tn, "FP": fp, "FN": fn, "TP": tp,
+        "PairWins": int((positives > negatives).sum()),
+        "PairTies": int((positives == negatives).sum()),
         "Accuracy": (tp + tn) / len(labels),
         "Sensitivity": tp / (tp + fn),
         "Specificity": tn / (tn + fp),
@@ -114,56 +149,79 @@ def classification_metrics(labels, scores):
     }
 
 
+def validation_metrics(task, model, val, val_y):
+    scores = positive_scores(task, model, val)
+    auc = roc_auc_score(val_y, scores)
+    if not math.isfinite(auc):
+        raise ValueError("Validation ROC AUC is undefined")
+    return auc, float(np.mean((scores >= 0.50) == val_y))
+
+
 def fit(task, model, train, train_y, val, val_y, args, path):
     """Only training and validation labels cross this boundary."""
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.wd)
-    best_auc, best_epoch = -math.inf, 0
+    best_auc, best_acc, best_epoch = -math.inf, None, 0
     for epoch in range(1, args.num_epochs + 1):
         for group in optimizer.param_groups:
             group["lr"] = learning_rate(epoch, args.num_epochs, args.lr)
         model.train()
         task.train_epoch(model, optimizer, train, train_y)
-        val_auc = roc_auc_score(val_y, positive_scores(task, model, val))
-        if not math.isfinite(val_auc):
-            raise ValueError("Validation ROC AUC is undefined")
+        val_auc, val_acc = validation_metrics(task, model, val, val_y)
         if val_auc > best_auc:
-            best_auc, best_epoch = val_auc, epoch
-            torch.save(model.state_dict(), path)
+            best_auc, best_acc, best_epoch = val_auc, val_acc, epoch
+            if path is not None:
+                torch.save(model.state_dict(), path)
         elif epoch - best_epoch >= args.patience:
             break
-    return best_epoch, best_auc, epoch
+    return best_epoch, best_auc, best_acc, epoch
 
 
-def evaluate(task, labels, splits, args, directory):
-    """Each outer test fold is scored once per seed, after restoring its checkpoint."""
+def evaluate(task, labels, splits, args, directory, *, validation_only=False):
+    """Sweeps retain validation metrics only. Main runs score each holdout once."""
     directory.mkdir(parents=True, exist_ok=True)
     rows = []
     for fold, (train, val, test) in enumerate(splits):
-        train_y = torch.as_tensor(labels[train], dtype=torch.long, device=task.device)
         for seed in args.seeds:
             set_seed(seed)
-            model = task.build_model().to(task.device)
-            # Keep the original single-seed path usable by the plotting scripts.
-            seed_dir = directory if seed == 42 else directory / f"seed_{seed}"
-            seed_dir.mkdir(parents=True, exist_ok=True)
-            path = seed_dir / f"fold_{fold}_best.pth"
-            best_epoch, best_auc, last_epoch = fit(
-                task, model, train, train_y, val, labels[val], args, path
-            )
-            model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-            scores = positive_scores(task, model, test)
-            metrics = classification_metrics(labels[test], scores)
+            if hasattr(task, "fit_estimator"):
+                model = task.fit_estimator(train, labels[train], seed)
+                best_auc, best_acc = validation_metrics(task, model, val, labels[val])
+                best_epoch = last_epoch = None
+            else:
+                model = task.build_model().to(task.device)
+                train_y = torch.as_tensor(labels[train], dtype=torch.long, device=task.device)
+                path = None
+                if not validation_only:
+                    seed_dir = directory if seed == 42 else directory / f"seed_{seed}"
+                    seed_dir.mkdir(parents=True, exist_ok=True)
+                    path = seed_dir / f"fold_{fold}_best.pth"
+                best_epoch, best_auc, best_acc, last_epoch = fit(
+                    task, model, train, train_y, val, labels[val], args, path
+                )
+                if path is not None:
+                    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+            metrics = {}
+            if not validation_only:
+                scores = positive_scores(task, model, test)
+                metrics = classification_metrics(labels[test], scores)
             del model
             rows.append({
                 "Model": task.name, "Fold": fold, "Seed": seed, "SplitSeed": args.split_seed,
+                "FoldNumber": fold + 1, "NumROIs": args.num_rois, "WindowTR": args.window_size,
+                "ScanTR": args.num_timepoints, "StrideTR": args.stride,
+                "Windows": 1 + (args.num_timepoints - args.window_size) // args.stride,
+                "Input": "BOLD" if args.bold else "FisherZ",
+                "TopK": getattr(task, "top_k", None),
+                "Adapter": args.mmgl_factory if task.name == "mmgl" else None,
                 "TrainN": len(train), "ValN": len(val), "TestN": len(test),
                 "BestEpoch": best_epoch, "LastEpoch": last_epoch, "ValAUC": best_auc,
-                "Delta": args.delta, "Clip": args.clip, **metrics,
+                "ValACC": best_acc, "Delta": args.delta, "Clip": args.clip, **metrics,
             })
-            print(f"{task.name} fold={fold} seed={seed} epoch={best_epoch} "
-                  f"val_auc={best_auc:.4f} test_auc={metrics['AUC']:.4f}")
+            print(f"{task.name} fold={fold + 1} seed={seed} epoch={best_epoch} "
+                  f"val_auc={best_auc:.4f} val_acc={best_acc:.4f}")
     results = pd.DataFrame(rows)
-    results.to_csv(directory / "fold_metrics.csv", index=False)
+    filename = "validation_runs.csv" if validation_only else "fold_metrics.csv"
+    results.to_csv(directory / filename, index=False)
     return results
 
 
@@ -171,7 +229,8 @@ def report(evaluations, directory):
     """Equal weight per outer-fold/seed combination, with sample SD."""
     summaries = []
     for frame in evaluations:
-        row = {"Model": frame["Model"].iat[0]}
+        row = {"Model": frame["Model"].iat[0],
+               "PooledAccuracy": (frame["TP"].sum() + frame["TN"].sum()) / frame["TestN"].sum()}
         for name in METRICS:
             values = frame[name]
             row[name] = values.mean()
@@ -180,3 +239,5 @@ def report(evaluations, directory):
     summary = pd.DataFrame(summaries)
     print(summary.to_string(index=False))
     summary.to_csv(directory / "summary.csv", index=False)
+    if len(evaluations) > 1:
+        pd.concat(evaluations, ignore_index=True).to_csv(directory / "all_fold_metrics.csv", index=False)

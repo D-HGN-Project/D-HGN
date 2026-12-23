@@ -4,7 +4,7 @@ import torch
 from torch.nn import functional as F
 
 from dhgn_model import create_dhgn_model
-from training import evaluate, prepare, report, training_parser
+from training import evaluate, output_path, prepare, report, training_parser
 
 
 class PopulationTask:
@@ -13,6 +13,7 @@ class PopulationTask:
         self.dynamic_fc = dynamic_fc
         self.device = dynamic_fc.device
         self.batch_size = args.batch_size
+        self.top_k = None if variant in ("w/o Graph", "fMRI-only") else args.top_k
         self.modal = demographics if variant in ("w/o SC", "w/o SC + Attention") else sc
         self.config = dict(
             ablation=variant, num_rois=dynamic_fc.shape[-1], num_windows=dynamic_fc.shape[1],
@@ -59,7 +60,7 @@ def run_population(variants, experiment):
     dynamic = torch.as_tensor(dynamic, device=device)
     sc = torch.as_tensor(sc, device=device)
     demographics = torch.as_tensor(loader.non_imaging_data, device=device)
-    directory = args.ckpt_path / "_vs_".join(args.groups)
+    directory = output_path(args, args.ckpt_path)
     if experiment != "main":
         directory = directory / experiment
 

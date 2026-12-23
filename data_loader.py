@@ -1,4 +1,4 @@
-"""Load matched GRETNA Fisher-z dFC windows and DSI Studio streamline counts."""
+"""Pair regional BOLD series or Fisher-z windows with DSI Studio streamline counts."""
 import os
 import re
 from pathlib import Path
@@ -43,17 +43,29 @@ def _one_file(candidates, subject_id, modality):
 
 
 class DHGNDataLoader:
-    def __init__(self, data_root="./data", *, delta=None, clip=None):
+    def __init__(self, data_root="./data", *, delta=None, clip=None, num_rois=90,
+                 num_timepoints=130, window_size=60, stride=1, bold=False):
         self.data_root = Path(data_root)
-        self.num_rois = 90
-        self.num_timepoints = 130
-        self.window_size = 60
-        self.stride = 1
+        if not all(isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+                   for v in (num_rois, num_timepoints, window_size, stride)):
+            raise ValueError("ROI count, scan length, window size and stride must be integers")
+        if num_rois not in (90, 200):
+            raise ValueError("Expected 90 ROIs (AAL90) or 200 ROIs (Schaefer-200)")
+        if stride < 1 or not 2 <= window_size <= num_timepoints:
+            raise ValueError("Require stride >= 1 and 2 <= window_size <= num_timepoints")
+        self.num_rois = num_rois
+        self.num_timepoints = num_timepoints
+        self.window_size = window_size
+        self.stride = stride
+        self.bold = bold
         self.num_windows = (self.num_timepoints - self.window_size) // self.stride + 1
+        if self.num_windows < 2:
+            raise ValueError("Across-window standardization requires at least two complete windows")
         self.delta = delta if delta is not None else os.getenv("DHGN_DELTA")
         self.clip = clip if clip is not None else os.getenv("DHGN_CLIP")
 
-    def load_all_data(self, groups=("EMCI", "CN"), use_sc=True, *, expected_counts=None):
+    def load_all_data(self, groups=("EMCI", "CN"), use_sc=True, *, expected_counts=None,
+                      reference_root=None):
         """Read manifest rows in group and CSV order, requiring matched SC when requested."""
         if self.delta is None or self.clip is None:
             raise ValueError("Set delta and clip explicitly or set DHGN_DELTA and DHGN_CLIP")
@@ -71,10 +83,19 @@ class DHGNDataLoader:
         counts = {}
         for group in groups:
             manifest = _read_manifest(self.data_root / f"{group}.csv")
+            if reference_root is not None:
+                reference = _read_manifest(Path(reference_root) / f"{group}.csv")
+                if not manifest.subject.str.casefold().equals(reference.subject.str.casefold()):
+                    raise ValueError(f"{group}: subject IDs or order differ from the reference cohort")
             group_dir = self.data_root / group
-            dfc_files = {}
-            for f in (group_dir / "GretnaDFCMatrixZ").glob("z*.mat"):
-                dfc_files.setdefault(_local_key(f.stem[1:]), []).append(f)
+            functional_files = {}
+            if self.bold:
+                paths = (group_dir / "BOLD").glob("*.npy")
+            else:
+                paths = (group_dir / "GretnaDFCMatrixZ").glob("z*.mat")
+            for f in paths:
+                key = _local_key(f.stem if self.bold else f.stem[1:])
+                functional_files.setdefault(key, []).append(f)
             local_ids = set()
             for subject_id, subject, age, sex in manifest.itertuples(index=False, name=None):
                 key = _local_key(subject_id)
@@ -83,8 +104,9 @@ class DHGNDataLoader:
                     raise ValueError(f"{group}/{subject_id}: missing or duplicate participant ID")
                 seen.add(participant)
                 local_ids.add(key)
-                dfc_file = _one_file(dfc_files.get(key, []), subject_id, "dFC")
-                windows, mean = self._load_dynamic_fc(dfc_file)
+                path = _one_file(functional_files.get(key, []), subject_id,
+                                 "BOLD" if self.bold else "dFC")
+                windows, mean = self._load_bold_fc(path) if self.bold else self._load_dynamic_fc(path)
                 dynamic.append(windows)
                 mean_fc.append(mean)
                 if use_sc:
@@ -116,6 +138,32 @@ class DHGNDataLoader:
         modal = np.stack(structural) if use_sc else self.non_imaging_data
         return np.stack(dynamic), modal, np.asarray(labels, dtype=np.int64), subject_ids
 
+    def _load_bold_fc(self, path):
+        """Compute Pearson correlations from preprocessed regional time series."""
+        series = np.load(path, allow_pickle=False)
+        shape = (self.num_timepoints, self.num_rois)
+        if not isinstance(series, np.ndarray) or series.shape != shape or series.dtype.kind not in "iuf":
+            raise ValueError(f"{path}: expected a real numeric BOLD array of shape {shape}")
+        series = series.astype(np.float64, copy=False)
+        if not np.isfinite(series).all():
+            raise ValueError(f"{path}: BOLD time series must be finite")
+
+        data = np.empty((self.num_windows, self.num_rois, self.num_rois), dtype=np.float64)
+        bound = np.nextafter(1.0, 0.0)
+        for t in range(self.num_windows):
+            start = t * self.stride
+            block = series[start:start + self.window_size]
+            centered = block - block.mean(axis=0)
+            norms = np.linalg.norm(centered, axis=0)
+            if np.any(np.ptp(block, axis=0) == 0) or np.any(norms == 0) or not np.isfinite(norms).all():
+                raise ValueError(f"{path}: undefined Pearson correlation in window {t + 1}")
+            centered /= norms
+            corr = centered.T @ centered
+            np.fill_diagonal(corr, 0)
+            # Keep atanh finite at exact +/-1 independently of the post-z-score clip.
+            data[t] = np.arctanh(np.clip(corr, -bound, bound))
+        return self._standardize_windows(data, path)
+
     def _load_dynamic_fc(self, mat_path):
         """Inputs under GretnaDFCMatrixZ are already Fisher-transformed."""
         mat = sio.loadmat(mat_path)
@@ -139,17 +187,31 @@ class DHGNDataLoader:
                 raise ValueError(f"{mat_path}: expected one Fisher-z dFC array")
             data = candidates[0]
 
+            size = self.num_rois
+            if data.shape == (size, size, size) and self.num_windows == size:
+                # In a cubic array, infer the time axis from ROI-pair symmetry.
+                first = np.allclose(data, data.swapaxes(1, 2), equal_nan=True)
+                last = np.allclose(data, data.swapaxes(0, 1), equal_nan=True)
+                if first == last:
+                    raise ValueError(f"{mat_path}: ambiguous dFC axes, supply ordered DZStruct windows")
+                if last:
+                    data = np.moveaxis(data, -1, 0)
+            elif data.shape == (size, size, self.num_windows):
+                data = np.moveaxis(data, -1, 0)
+        return self._standardize_windows(data, mat_path)
+
+    def _standardize_windows(self, data, path):
+        """Both sources enter here as Fisher-z values, ordered [window, ROI, ROI]."""
         size = self.num_rois
-        if data.shape == (size, size, self.num_windows):
-            data = np.moveaxis(data, -1, 0)
         if data.shape != (self.num_windows, size, size) or not np.isrealobj(data):
-            raise ValueError(f"{mat_path}: invalid dFC dimensions or type: {data.shape}")
+            raise ValueError(f"{path}: expected real dFC windows of shape "
+                             f"{(self.num_windows, size, size)}, found {data.shape}")
         data = np.array(data, dtype=np.float64, copy=True)
         # Self-correlations have undefined Fisher z and are not input connections.
         index = np.arange(size)
         data[:, index, index] = 0
         if not np.isfinite(data).all() or not np.allclose(data, data.transpose(0, 2, 1)):
-            raise ValueError(f"{mat_path}: expected finite, symmetric dFC windows")
+            raise ValueError(f"{path}: expected finite, symmetric dFC windows")
         # Each pair has its own mean and population SD over this participant's windows.
         mean = data.mean(axis=0)
         data = (data - mean) / (data.std(axis=0) + self.delta)
@@ -173,8 +235,9 @@ class DHGNDataLoader:
         if issparse(matrix):
             matrix = matrix.toarray()
         size = self.num_rois
-        if matrix is None or matrix.shape not in ((size, size), (116, 116)) or not np.isrealobj(matrix):
-            raise ValueError(f"{path}: expected a 90×90 or 116×116 connectivity matrix")
+        valid_shapes = ((90, 90), (116, 116)) if size == 90 else ((200, 200),)
+        if matrix is None or matrix.shape not in valid_shapes or not np.isrealobj(matrix):
+            raise ValueError(f"{path}: expected a real structural matrix with shape in {valid_shapes}")
         counts = np.array(matrix[:size, :size], dtype=np.float32, copy=True)
         np.fill_diagonal(counts, 0)
         if not np.isfinite(counts).all() or (counts < 0).any() or not np.array_equal(counts, counts.T):

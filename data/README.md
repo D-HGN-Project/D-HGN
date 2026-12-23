@@ -1,21 +1,22 @@
 # Data Directory
 
-Place the processed ADNI rs-fMRI and DTI files here before running the experiments.
-
-Expected structure:
+Put the processed ADNI inputs here for the default AAL90 experiment. Use
+separate roots for other atlases or precomputed window lengths. See the
+[input formats and normalization parameters](../README.md#data-preparation).
+Every group needs a CSV, one of the two functional inputs and structural matrices.
 
 ```text
 data/
 ├── CN.csv
 ├── EMCI.csv
-├── AD.csv
 ├── CN/GretnaDFCMatrixZ/
+├── CN/BOLD/                  # Alternative with --bold
 ├── CN/Final_SC_Matrices/
 ├── EMCI/GretnaDFCMatrixZ/
-├── EMCI/Final_SC_Matrices/
-├── AD/GretnaDFCMatrixZ/
-└── AD/Final_SC_Matrices/
+├── EMCI/BOLD/                # Alternative with --bold
+└── EMCI/Final_SC_Matrices/
 ```
 
+For AD versus CN, provide an analogous `AD.csv` and `AD/` directory.
 ADNI data are not redistributed with this repository.
 
