@@ -11,9 +11,10 @@ class MultiHeadTemporalAttention(nn.Module):
     Multi-Head Attention for temporal aggregation
     每个头关注不同的时间依赖模式
     """
-    def __init__(self, hidden_dim, num_heads=4, dropout=0.1):
+    def __init__(self, hidden_dim, num_heads=4, dropout=0.3):
         super(MultiHeadTemporalAttention, self).__init__()
-        assert hidden_dim % num_heads == 0, "hidden_dim must be divisible by num_heads"
+        if num_heads < 1 or hidden_dim % num_heads:
+            raise ValueError("The flattened window width must be divisible by num_heads")
         
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
@@ -49,6 +50,8 @@ class MultiHeadTemporalAttention(nn.Module):
         # [batch, heads, time, time]
         scores = torch.matmul(Q, K.transpose(-2, -1)) * self.scale
         attn_weights = F.softmax(scores, dim=-1)
+        # Average over heads and queries to get the mass received by each key.
+        avg_weights = attn_weights.mean(dim=(1, 2)).unsqueeze(-1)
         attn_weights = self.dropout(attn_weights)
         
         # Apply attention to values
@@ -65,132 +68,68 @@ class MultiHeadTemporalAttention(nn.Module):
         # Final projection
         output = self.out_linear(output)
         
-        # Return weights for compatibility (average across heads)
-        avg_weights = attn_weights.mean(dim=1).mean(dim=-1, keepdim=True)  # [batch, time, 1]
-        
         return output, avg_weights
 
-class SpatioTemporalExtractor(nn.Module):
-    """
-    基于注意力的时空特征提取器
-    策略：Spatial CNN (提取单帧特征) -> Temporal Attention (加权聚合)
-    """
-    
-    def __init__(self, 
-                 num_rois=90,
-                 roi_feature_dim=90,
-                 spatial_hidden_dim=64,
-                 temporal_hidden_dim=128,
-                 output_dim=256,
-                 gat_heads=4,
 
-                 gru_layers=2,
-                 dropout=0.1,
-                 ablation=None):  # Add ablation parameter
-        super(SpatioTemporalExtractor, self).__init__()
-        
+class SpatioTemporalExtractor(nn.Module):
+    """Project each window, aggregate over time, then embed each participant."""
+
+    def __init__(self, num_rois=90, roi_feature_dim=90, spatial_hidden_dim=64,
+                 temporal_hidden_dim=192, output_dim=192, gat_heads=4,
+                 gru_layers=2, dropout=0.3, ablation=None):
+        super().__init__()
         self.num_rois = num_rois
         self.output_dim = output_dim
         self.ablation = ablation
-        
-        # 1. 空间特征提取 (处理单个FC矩阵)
-        self.use_spatial = True
-        if ablation == 'w/o Spatial':
-             self.use_spatial = False
-             # 原始特征维度: dim=2 (N*N flattened later)
-             # But here we treat N as channels first?
-             # Logic below: x = [B*T, N, N]
-             # If skip spatial: flatten to [B*T, N*N]
-             self.temporal_dim = num_rois * num_rois
-        else:
-             self.spatial_extractor = nn.Sequential(
+        self.use_spatial = ablation != 'w/o Spatial'
+        self.use_attention = ablation not in ('w/o Attention', 'w/o SC + Attention')
+
+        # Keep legacy constructor arguments for old plotting configurations.
+        # The window width follows the actual feature map, including for other atlases.
+        if self.use_spatial:
+            self.spatial_extractor = nn.Sequential(
                 nn.Conv1d(num_rois, 64, kernel_size=1),
                 nn.BatchNorm1d(64),
                 nn.ReLU(),
                 nn.Dropout(dropout),
-                
                 nn.Conv1d(64, 128, kernel_size=1),
                 nn.BatchNorm1d(128),
                 nn.ReLU(),
-                nn.Dropout(dropout)
+                nn.Dropout(dropout),
             )
-             # Hidden = 128 * num_rois (Flatten后)
-             self.temporal_dim = 128 * num_rois
-        
-        # 2. 时间聚合 (Attention)
-        self.use_attention = True
-        if ablation == 'w/o Attention':
-             self.use_attention = False
-             # If no attention, simple mean pooling, no parameters needed here
-             # But we might need a projection to match output dim if not using Attention class
-             pass
+            self.temporal_dim = 128 * num_rois
         else:
+            self.temporal_dim = num_rois * num_rois
+
+        if self.use_attention:
             self.temporal_attention = MultiHeadTemporalAttention(
-                hidden_dim=self.temporal_dim,
-                num_heads=4,
-                dropout=dropout
+                hidden_dim=self.temporal_dim, num_heads=gat_heads, dropout=dropout
             )
-        
-        # 3. 最终投影
         self.projection = nn.Sequential(
             nn.Linear(self.temporal_dim, output_dim),
             nn.LayerNorm(output_dim),
             nn.ReLU(),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
-        
+
     def forward(self, dynamic_fc, return_attention=False):
-        """
-        Args:
-            dynamic_fc: [Batch, Time, N, N]
-            return_attention: Whether to return attention weights
-            
-        Returns:
-            feature: [Batch, Output]
-            weights: [Batch, Time, 1] (if return_attention=True)
-        """
-        # 处理输入维度
-        if dynamic_fc.dim() == 3:
+        if dynamic_fc.ndim == 3:
             dynamic_fc = dynamic_fc.unsqueeze(0)
-            
-        batch_size, num_windows, num_nodes, _ = dynamic_fc.shape
-        
-        # 1. 重塑以进行批量空间提取
-        # [B, T, N, N] -> [B*T, N, N]
-        x = dynamic_fc.view(-1, num_nodes, num_nodes)
-        
-        # 2. 空间特征提取
+        if dynamic_fc.ndim != 4 or dynamic_fc.shape[-2:] != (self.num_rois, self.num_rois):
+            raise ValueError("Expected dFC with shape [participants, windows, ROIs, ROIs]")
+
+        batch, windows = dynamic_fc.shape[:2]
+        maps = dynamic_fc.flatten(0, 1)
         if self.use_spatial:
-            # CNN期望输入: [Batch, Channels, Length] -> 这里把N看作Channel
-            spatial_feat = self.spatial_extractor(x)  # [B*T, 128, N]
-            # 展平空间特征
-            spatial_feat = spatial_feat.flatten(start_dim=1) # [B*T, 128*N]
-        else:
-            # Ablation: w/o Spatial
-            # Flatten directly: [B*T, N*N]
-            spatial_feat = x.flatten(start_dim=1)
-        
-        # 3. 重塑回时序结构
-        # [B*T, Hidden] -> [B, T, Hidden]
-        spatial_feat = spatial_feat.view(batch_size, num_windows, -1)
-        
-        weights = None
-        # 4. 时间注意力聚合
+            maps = self.spatial_extractor(maps)
+        sequence = maps.reshape(batch, windows, self.temporal_dim)
         if self.use_attention:
-             temporal_feat, weights = self.temporal_attention(spatial_feat) # [B, Hidden]
+            pooled, weights = self.temporal_attention(sequence)
         else:
-             # Ablation: w/o Attention
-             # Mean Pooling
-             temporal_feat = spatial_feat.mean(dim=1) # [B, Hidden]
-             weights = None 
-        
-        # 5. 投影
-        output = self.projection(temporal_feat) # [B, Output]
-        
-        if return_attention:
-            return output, weights
-            
-        return output
+            pooled, weights = sequence.mean(dim=1), None
+        features = self.projection(pooled)
+        return (features, weights) if return_attention else features
+
 
 if __name__ == "__main__":
     # 测试

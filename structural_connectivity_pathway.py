@@ -8,10 +8,33 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _topk_graph(features, k, *, demographic=False):
+    """Keep off-diagonal neighbours and gradients through their cosine weights."""
+    if k < 1:
+        raise ValueError("top_k must be positive")
+    unit = F.normalize(features, p=2, dim=1)
+    similarity = unit @ unit.T
+    if not demographic:
+        similarity = similarity.clamp_min(0)
+
+    n = features.size(0)
+    diagonal = torch.eye(n, device=features.device, dtype=torch.bool)
+    weights, indices = similarity.masked_fill(diagonal, -torch.inf).topk(
+        min(k, n - 1), dim=1
+    )
+    directed = torch.zeros_like(similarity).scatter(1, indices, weights)
+    adjacency = (directed + directed.T) / 2
+    if demographic:
+        adjacency = adjacency.clamp_min(0)
+        maximum = adjacency.max()
+        adjacency = adjacency / torch.where(maximum > 0, maximum, torch.ones_like(maximum))
+    return adjacency
+
+
 class SCProcessor(nn.Module):
     """SC矩阵处理器 - 基于DTI结构连接矩阵计算被试相似度"""
     
-    def __init__(self, num_rois=90, hidden_dim=256, output_dim=64, dropout=0.2):
+    def __init__(self, num_rois=90, hidden_dim=96, output_dim=48, dropout=0.3, top_k=10):
         """
         Args:
             num_rois: ROI数量 (AAL90=90)
@@ -22,6 +45,7 @@ class SCProcessor(nn.Module):
         super(SCProcessor, self).__init__()
         
         self.num_rois = num_rois
+        self.top_k = top_k
         self.input_dim = num_rois * num_rois  # 90*90 = 8100
         self.output_dim = output_dim
         
@@ -40,57 +64,13 @@ class SCProcessor(nn.Module):
         )
         
     def forward(self, sc_batch):
-        """
-        Args:
-            sc_batch: [n_subjects, 90, 90] SC矩阵
-        Returns:
-            features: [n_subjects, output_dim] 编码后的特征
-            adj_matrix: [n_subjects, n_subjects] 基于SC相似度的邻接矩阵
-        """
-        batch_size = sc_batch.size(0)
-        
-        # 1. 展平SC矩阵
-        sc_flat = sc_batch.view(batch_size, -1)  # [n, 8100]
-        
-        # 2. MLP编码
-        features = self.encoder(sc_flat)  # [n, output_dim]
-        
-        # 3. 计算被试间相似度作为群体图的边
-        adj_matrix = self.compute_topk_similarity(features, k=10)
-        
-        return features, adj_matrix
-    
-    def compute_topk_similarity(self, features, k=10):
-        """Top-K稀疏化：每个节点只连接最相似的K个节点"""
-        # 归一化特征
-        features_norm = F.normalize(features, p=2, dim=1)
-        
-        # 余弦相似度
-        similarity_matrix = torch.mm(features_norm, features_norm.t())
-        
-        # 移除对角线（自己）
-        similarity_matrix.fill_diagonal_(-1e9)
-        
-        # Top-K选择
-        batch_size = similarity_matrix.size(0)
-        k = min(k, batch_size - 1)
-        
-        topk_values, topk_indices = torch.topk(similarity_matrix, k, dim=1)
-        
-        # 构建稀疏邻接矩阵
-        adj_matrix = torch.zeros_like(similarity_matrix)
-        for i in range(batch_size):
-            adj_matrix[i, topk_indices[i]] = topk_values[i]
-        
-        # 对称化（无向图）
-        adj_matrix = (adj_matrix + adj_matrix.t()) / 2.0
-        
-        # 归一化到[0,1]
-        adj_matrix = torch.clamp(adj_matrix, min=0)
-        if adj_matrix.max() > 0:
-            adj_matrix = adj_matrix / adj_matrix.max()
-        
-        return adj_matrix
+        if sc_batch.ndim != 3 or sc_batch.shape[1:] != (self.num_rois, self.num_rois):
+            raise ValueError("Expected one square structural matrix per participant")
+        features = self.encoder(sc_batch.flatten(start_dim=1))
+        return features, self.compute_topk_similarity(features)
+
+    def compute_topk_similarity(self, features, k=None):
+        return _topk_graph(features, self.top_k if k is None else k)
 
 
 class NonImagingProcessor(nn.Module):
@@ -98,10 +78,12 @@ class NonImagingProcessor(nn.Module):
 
     def __init__(self,
                  input_dim=2,  # 年龄 + 性别
-                 hidden_dims=[64, 128, 64],
-                 dropout=0.2):
+                 hidden_dims=(64, 128, 64),
+                 dropout=0.3,
+                 top_k=10):
         super(NonImagingProcessor, self).__init__()
 
+        self.top_k = top_k
         layers = []
         prev_dim = input_dim
 
@@ -118,36 +100,13 @@ class NonImagingProcessor(nn.Module):
         self.output_dim = hidden_dims[-1]
 
     def forward(self, non_imaging_data):
-        """
-        Returns:
-            features: [n_subjects, output_dim]
-            adj_matrix: [n_subjects, n_subjects] 稀疏邻接矩阵
-        """
+        if non_imaging_data.ndim != 2:
+            raise ValueError("Expected one demographic vector per participant")
         features = self.mlp(non_imaging_data)
-        adj_matrix = self.compute_topk_similarity(features, k=10)
-        return features, adj_matrix
-    
-    def compute_topk_similarity(self, features, k=10):
-        """Top-K稀疏化"""
-        features_norm = F.normalize(features, p=2, dim=1)
-        similarity_matrix = torch.mm(features_norm, features_norm.t())
-        similarity_matrix.fill_diagonal_(-1e9)
-        
-        batch_size = similarity_matrix.size(0)
-        k = min(k, batch_size - 1)
-        
-        topk_values, topk_indices = torch.topk(similarity_matrix, k, dim=1)
-        
-        adj_matrix = torch.zeros_like(similarity_matrix)
-        for i in range(batch_size):
-            adj_matrix[i, topk_indices[i]] = topk_values[i]
-        
-        adj_matrix = (adj_matrix + adj_matrix.t()) / 2.0
-        adj_matrix = torch.clamp(adj_matrix, min=0)
-        if adj_matrix.max() > 0:
-            adj_matrix = adj_matrix / adj_matrix.max()
-        
-        return adj_matrix
+        return features, self.compute_topk_similarity(features)
+
+    def compute_topk_similarity(self, features, k=None):
+        return _topk_graph(features, self.top_k if k is None else k, demographic=True)
 
 
 # 统一接口

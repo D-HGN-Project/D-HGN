@@ -23,254 +23,184 @@ class SimpleMLP(nn.Module):
             nn.Linear(hidden_dim, num_classes)
         )
     def forward(self, x, adj=None):
-        # Ignore adjacency matrix
         return self.fc(x)
 
 
 class DHGN(nn.Module):
-    """
-    D-HGN完整模型
-    
-    架构:
-    1. 动态成像通路 (Dynamic Imaging Pathway)
-       - 时空特征提取器 (Mean Pooling + CNN)
-    2. 静态非成像通路 (Static Non-Imaging Pathway)
-       - 非成像数据处理器 (Normalization + MLP + Similarity)
-    3. 群体图分类器 (Population Graph Classifier)
-       - 残差GNN + 多尺度融合
-    """
-    
-    def __init__(self,
-                 # 数据参数
-                 num_rois=90,
-                 num_windows=71,
-                 num_classes=2,
-                 # 时空提取器参数
-                 spatial_hidden_dim=64,
-                 temporal_hidden_dim=256,
-                 st_output_dim=384,
-                 # 模态处理参数
-                 use_sc=True,  # 是否使用SC矩阵模式
-                 sc_hidden_dim=256,
-                 sc_output_dim=64,
-                 non_imaging_dim=2,  # 备用: 年龄 + 性别
-                 non_imaging_hidden=[64, 128, 64],
-                 # 群体分类器参数
-                 population_hidden_dim=128,
+    """Participant features and a single full-cohort graph for each forward pass."""
 
-                 num_gnn_layers=4,
-                 # 通用参数
-                 dropout=0.3,
-                 ablation=None): # Add ablation parameter
-        """
-        Args:
-            num_rois: ROI数量 (AAL90=90)
-            num_windows: 动态图窗口数 (71)
-            num_classes: 分类类别数 (2: EMCI vs CN)
-            spatial_hidden_dim: 空间GNN隐藏维度
-            temporal_hidden_dim: 时间GRU隐藏维度
-            st_output_dim: 时空提取器输出维度
-            non_imaging_dim: 非成像数据维度
-            non_imaging_hidden: 非成像MLP隐藏层维度列表
-            population_hidden_dim: 群体分类器隐藏维度
-            num_gnn_layers: 群体分类器GNN层数
-            dropout: dropout比率
-            ablation: 消融实验变体名称
-        """
-        super(DHGN, self).__init__()
-        
+    def __init__(
+        self,
+        num_rois=90,
+        num_windows=71,
+        num_classes=2,
+        spatial_hidden_dim=64,
+        temporal_hidden_dim=192,
+        st_output_dim=192,
+        use_sc=True,
+        sc_hidden_dim=96,
+        sc_output_dim=48,
+        non_imaging_dim=2,
+        non_imaging_hidden=(64, 128, 64),
+        population_hidden_dim=96,
+        num_gnn_layers=3,
+        dropout=0.3,
+        ablation=None,
+        top_k=10,
+        num_heads=4,
+    ):
+        super().__init__()
+        if ablation == 'w/o fMRI':
+            ablation = 'DTI-only'
+        if ablation not in (None, 'w/o SC', 'w/o Attention', 'w/o SC + Attention',
+                            'fMRI-only', 'w/o Graph', 'DTI-only', 'w/o Spatial'):
+            raise ValueError(f"Unknown ablation: {ablation}")
         self.ablation = ablation
-        
-        # 为 DTI-only 类消融添加 SC 特征投影层 (小型 MLP)
-        if ablation in ['w/o fMRI', 'DTI-only']:
+        self.st_output_dim = st_output_dim
+        self.num_windows = num_windows
+        if ablation == 'DTI-only':
             self.sc_feature_proj = nn.Sequential(
                 nn.Linear(num_rois * num_rois, 512),
                 nn.ReLU(),
-                nn.Dropout(0.3),
+                nn.Dropout(dropout),
                 nn.Linear(512, st_output_dim),
-                nn.ReLU()
-            )
-        
-        # 1. 动态成像通路：时空特征提取器
-        self.dynamic_imaging_pathway = SpatioTemporalExtractor(
-            num_rois=num_rois,
-            spatial_hidden_dim=spatial_hidden_dim,
-            temporal_hidden_dim=temporal_hidden_dim,
-            output_dim=st_output_dim,
-            dropout=0.1,
-            ablation=ablation
-        )
-        
-        # 2. 模态处理通路：SC矩阵 或 非成像数据
-        # Ablation: w/o SC force use_sc=False
-        if ablation == 'w/o SC':
-            use_sc = False
-            
-        self.use_sc = use_sc
-        if use_sc:
-            self.modal_processor = SCProcessor(
-                num_rois=num_rois,
-                hidden_dim=sc_hidden_dim,
-                output_dim=sc_output_dim,
-                dropout=0.2
+                nn.ReLU(),
             )
         else:
-            self.modal_processor = NonImagingProcessor(
-                input_dim=non_imaging_dim,
-                hidden_dims=non_imaging_hidden,
-                dropout=0.2
+            self.dynamic_imaging_pathway = SpatioTemporalExtractor(
+                num_rois=num_rois,
+                spatial_hidden_dim=spatial_hidden_dim,
+                temporal_hidden_dim=temporal_hidden_dim,
+                output_dim=st_output_dim,
+                gat_heads=num_heads,
+                dropout=dropout,
+                ablation=ablation,
             )
-        
-        
-        # 3. 群体图分类器 (较高dropout=0.3，防止过拟合)
+
+        # Only instantiate encoders used by the chosen graph and node features.
+        if ablation in ('w/o Graph', 'fMRI-only'):
+            self.modal_processor = None
+        elif ablation in ('w/o SC', 'w/o SC + Attention') or not use_sc:
+            if ablation == 'DTI-only':
+                raise ValueError("DTI-only requires structural connectivity")
+            self.modal_processor = NonImagingProcessor(
+                input_dim=non_imaging_dim, hidden_dims=non_imaging_hidden,
+                dropout=dropout, top_k=top_k,
+            )
+        else:
+            self.modal_processor = SCProcessor(
+                num_rois=num_rois, hidden_dim=sc_hidden_dim,
+                output_dim=sc_output_dim, dropout=dropout, top_k=top_k,
+            )
+        self.use_sc = isinstance(self.modal_processor, SCProcessor)
+
         if ablation == 'w/o Graph':
             self.population_graph_classifier = SimpleMLP(
-                input_dim=st_output_dim,
-                hidden_dim=population_hidden_dim,
-                num_classes=num_classes,
-                dropout=0.3
+                st_output_dim, population_hidden_dim, num_classes, dropout
             )
         else:
             self.population_graph_classifier = SimplifiedPopulationClassifier(
-                input_dim=st_output_dim,
-                hidden_dim=population_hidden_dim,
-                num_layers=num_gnn_layers,
-                num_classes=num_classes,
-                dropout=0.3  # 较高dropout防止过拟合
+                input_dim=st_output_dim, hidden_dim=population_hidden_dim,
+                num_layers=num_gnn_layers, num_classes=num_classes, dropout=dropout,
             )
-        
-    def forward(self, dynamic_fc_batch, modal_batch, return_attention=False):
-        """
-        前向传播
-        
-        Args:
-            dynamic_fc_batch: [batch_size, num_windows, num_rois, num_rois]
-                             动态功能连接序列
-            modal_batch: SC模式: [batch_size, num_rois, num_rois] SC矩阵
-                        非SC模式: [batch_size, 2] 年龄+性别
-            return_attention: 是否返回注意力权重
-            
-        Returns:
-            logits: [batch_size, num_classes] 分类logits
-            weights: [batch_size, num_windows, 1] 注意力权重 (if return_attention=True)
-        """
-        batch_size = dynamic_fc_batch.size(0)
-        attention_weights = None
-        
-        # 根据消融类型选择不同路径
-        if self.ablation == 'fMRI-only':
-            # fMRI-only: 只用动态FC，不用SC构建群体图
-            if return_attention:
-                node_features, attention_weights = self.dynamic_imaging_pathway(dynamic_fc_batch, return_attention=True)
-            else:
-                node_features = self.dynamic_imaging_pathway(dynamic_fc_batch)
-            # 使用简单邻接矩阵（全连接）
-            adj_matrix = torch.ones(batch_size, batch_size, device=dynamic_fc_batch.device) / batch_size
-            
-        elif self.ablation == 'DTI-only':
-            # DTI-only: 只用SC，不用动态FC
-            sc_flat = modal_batch.view(batch_size, -1)
-            node_features = self.sc_feature_proj(sc_flat)
-            # 用SC构建邻接矩阵
-            _, adj_matrix = self.modal_processor(modal_batch)
-            
-        elif self.ablation == 'w/o fMRI':
-            # 同 DTI-only
-            sc_flat = modal_batch.view(batch_size, -1)
-            node_features = self.sc_feature_proj(sc_flat)
-            _, adj_matrix = self.modal_processor(modal_batch)
-            
+
+    def _population_inputs(self, dynamic_fc, modal, batch_size, return_attention=False):
+        """Batch only the functional encoder. Preserve participant order and gradients."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        attention = None
+        if self.ablation == 'DTI-only':
+            nodes = self.sc_feature_proj(modal.flatten(start_dim=1))
         else:
-            # 正常多模态路径
-            if return_attention:
-                node_features, attention_weights = self.dynamic_imaging_pathway(dynamic_fc_batch, return_attention=True)
-            else:
-                node_features = self.dynamic_imaging_pathway(dynamic_fc_batch)
-            _, adj_matrix = self.modal_processor(modal_batch)
-        
-        # 群体图分类器
-        logits = self.population_graph_classifier(node_features, adj_matrix)
-        
-        if return_attention and attention_weights is not None:
-            return logits, attention_weights
-            
-        return logits
-    
+            parts, weights = [], []
+            # Manifests are grouped by diagnosis. Do not use that ordering to
+            # form training batches for the spatial BatchNorm layers.
+            order = torch.arange(len(dynamic_fc), device=dynamic_fc.device)
+            if self.training:
+                order = torch.randperm(len(dynamic_fc), device=dynamic_fc.device)
+            for indices in order.split(batch_size):
+                chunk = dynamic_fc.index_select(0, indices)
+                if return_attention:
+                    features, weight = self.dynamic_imaging_pathway(chunk, return_attention=True)
+                    if weight is not None:
+                        weights.append(weight)
+                else:
+                    features = self.dynamic_imaging_pathway(chunk)
+                parts.append(features)
+            # Restore the SC / demographic row order before building the graph.
+            inverse = order.argsort()
+            nodes = torch.cat(parts, dim=0)[inverse]
+            if weights:
+                attention = torch.cat(weights, dim=0)[inverse]
+
+        n = nodes.size(0)
+        descriptors, adjacency = None, None
+        if self.ablation == 'fMRI-only':
+            # Unit self-loops are added later, giving (I + 11^T / n) / 2.
+            adjacency = nodes.new_full((n, n), 1.0 / n)
+        elif self.modal_processor is not None:
+            if modal is None or modal.size(0) != n:
+                raise ValueError("Graph inputs must cover the same participants as the node features")
+            descriptors, adjacency = self.modal_processor(modal)
+        return nodes, adjacency, attention, descriptors
+
+    def encode_population(self, dynamic_fc, modal, batch_size=16, *, return_attention=False):
+        """Encode all nodes before selecting the training rows for latent Mixup."""
+        nodes, adjacency, attention, _ = self._population_inputs(
+            dynamic_fc, modal, batch_size, return_attention
+        )
+        if self.ablation == 'w/o Graph':
+            fused = nodes
+        else:
+            fused = self.population_graph_classifier.encode(nodes, adjacency)
+        return (fused, attention) if return_attention else fused
+
+    def classify(self, embeddings):
+        """Use the same head for original and mixed representations."""
+        if self.ablation == 'w/o Graph':
+            return self.population_graph_classifier(embeddings)
+        return self.population_graph_classifier.classifier(embeddings)
+
+    def forward(self, dynamic_fc_batch, modal_batch, return_attention=False):
+        if return_attention:
+            fused, weights = self.encode_population(
+                dynamic_fc_batch, modal_batch, return_attention=True
+            )
+            logits = self.classify(fused)
+            return (logits, weights) if weights is not None else logits
+        return self.classify(self.encode_population(dynamic_fc_batch, modal_batch))
+
     def get_embeddings(self, dynamic_fc_batch, modal_batch):
-        """
-        获取节点嵌入（用于可视化或分析）
-        
-        Returns:
-            node_features: [batch_size, st_output_dim] 时空特征
-            adj_matrix: [batch_size, batch_size] 邻接矩阵
-        """
-        batch_size = dynamic_fc_batch.size(0)
-        
-        # 提取时空特征
-        node_features = []
-        for i in range(batch_size):
-            dynamic_fc = dynamic_fc_batch[i]
-            node_feat = self.dynamic_imaging_pathway(dynamic_fc)
-            node_features.append(node_feat)
-        
-        node_features = torch.stack(node_features, dim=0)
-        
-        # 构建邻接矩阵
-        _, adj_matrix = self.modal_processor(modal_batch)
-        
-        return node_features, adj_matrix
+        """Return node features before propagation and the unnormalized adjacency."""
+        nodes, adjacency, _, _ = self._population_inputs(dynamic_fc_batch, modal_batch, 16)
+        return nodes, adjacency
 
 
 class DHGNWithAuxiliaryLoss(DHGN):
-    """
-    带辅助损失的D-HGN模型
-    可以添加额外的正则化或对比学习损失
-    """
-    
+    """Optional contrastive projection on pre-propagation node features."""
+
     def __init__(self, *args, **kwargs):
-        super(DHGNWithAuxiliaryLoss, self).__init__(*args, **kwargs)
-        
-        # 对比学习投影头（可选）
+        super().__init__(*args, **kwargs)
         self.projection_head = nn.Sequential(
-            nn.Linear(kwargs.get('st_output_dim', 256), 128),
+            nn.Linear(self.st_output_dim, 128),
             nn.ReLU(),
-            nn.Linear(128, 64)
+            nn.Linear(128, 64),
         )
-        
+
     def forward(self, dynamic_fc_batch, modal_batch, return_aux=False):
-        """
-        Args:
-            return_aux: 是否返回辅助信息用于计算额外损失
-        """
-        batch_size = dynamic_fc_batch.size(0)
-        
-        # 提取时空特征
-        node_features = []
-        for i in range(batch_size):
-            dynamic_fc = dynamic_fc_batch[i]
-            node_feat = self.dynamic_imaging_pathway(dynamic_fc)
-            node_features.append(node_feat)
-        
-        node_features = torch.stack(node_features, dim=0)
-        
-        # 构建邻接矩阵
-        modal_features, adj_matrix = self.modal_processor(modal_batch)
-        
-        # 分类
-        logits = self.population_graph_classifier(node_features, adj_matrix)
-        
+        nodes, adjacency, _, descriptors = self._population_inputs(
+            dynamic_fc_batch, modal_batch, 16
+        )
+        logits = self.population_graph_classifier(nodes, adjacency)
         if return_aux:
-            # 返回辅助信息
-            projected_features = self.projection_head(node_features)
             return logits, {
-                'node_features': node_features,
-                'modal_features': modal_features,
-                'adj_matrix': adj_matrix,
-                'projected_features': projected_features
+                'node_features': nodes,
+                'modal_features': descriptors,
+                'adj_matrix': adjacency,
+                'projected_features': self.projection_head(nodes),
             }
-        else:
-            return logits
-    
+        return logits
+
     def compute_contrastive_loss(self, features, labels, temperature=0.5):
         """
         计算对比学习损失（同类样本拉近，异类样本推远）
@@ -313,63 +243,5 @@ class DHGNWithAuxiliaryLoss(DHGN):
 
 
 def create_dhgn_model(config=None):
-    """
-    工厂函数：创建D-HGN模型
-    
-    Args:
-        config: 配置字典，如果为None则使用默认配置
-        
-    Returns:
-        model: D-HGN模型实例
-    """
-    if config is None:
-        config = {
-            'num_rois': 90,
-            'num_windows': 71,
-            'num_classes': 2,
-            'spatial_hidden_dim': 64,
-            'temporal_hidden_dim': 256,  # 增加容量 128 -> 256
-            'st_output_dim': 384,        # 增加容量 256 -> 384
-            'non_imaging_dim': 2,
-            'non_imaging_hidden': [64, 128, 64],
-            'population_hidden_dim': 128,
-            'num_gnn_layers': 4,
-            'dropout': 0.3
-        }
-    
-    model = DHGN(**config)
-    return model
-
-
-if __name__ == "__main__":
-    # 测试
-    print("测试D-HGN模型...")
-    
-    # 创建模型
-    model = create_dhgn_model()
-    print(f"模型参数量: {sum(p.numel() for p in model.parameters()):,}")
-    
-    # 模拟数据
-    batch_size = 8
-    dynamic_fc = torch.randn(batch_size, 71, 90, 90)  # [B, T, N, N]
-    non_imaging = torch.randn(batch_size, 2)  # [B, 2]
-    
-    # 前向传播
-    logits = model(dynamic_fc, non_imaging)
-    print(f"输入动态FC形状: {dynamic_fc.shape}")
-    print(f"输入非成像数据形状: {non_imaging.shape}")
-    print(f"输出logits形状: {logits.shape}")  # [8, 2]
-    print(f"预测类别: {torch.argmax(logits, dim=1)}")
-    
-    # 测试带辅助损失的模型
-    print("\n测试带辅助损失的D-HGN模型...")
-    model_aux = DHGNWithAuxiliaryLoss()
-    logits, aux_info = model_aux(dynamic_fc, non_imaging, return_aux=True)
-    print(f"辅助信息keys: {aux_info.keys()}")
-    
-    # 计算对比损失
-    labels = torch.randint(0, 2, (batch_size,))
-    contrastive_loss = model_aux.compute_contrastive_loss(
-        aux_info['projected_features'], labels
-    )
-    print(f"对比损失: {contrastive_loss.item():.4f}")
+    """Create the full model or a specified control with shared defaults."""
+    return DHGN(**(config or {}))

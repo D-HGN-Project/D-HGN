@@ -53,14 +53,14 @@ class MLPClassifier(nn.Module):
 class E2EBlock(nn.Module):
     def __init__(self, in_planes, planes, rois, bias=True):
         super().__init__()
-        self.d = rois
         self.cnn1 = nn.Conv2d(in_planes, planes, (1, rois), bias=bias)
         self.cnn2 = nn.Conv2d(in_planes, planes, (rois, 1), bias=bias)
         
     def forward(self, x):
         a = self.cnn1(x)
         b = self.cnn2(x)
-        return torch.cat([a]*self.d, 2) + torch.cat([b]*self.d, 3)
+        # [B, C, N, 1] + [B, C, 1, N] broadcasts to one N x N map.
+        return a + b
 
 class E2NBlock(nn.Module):
     def __init__(self, in_planes, planes, rois, bias=True):
@@ -198,24 +198,10 @@ class LSTMClassifier(nn.Module):
             nn.Linear(64, num_classes)
         )
         
-        self.triu_indices = torch.triu_indices(num_rois, num_rois, offset=1)
+        self.input_proj = nn.Linear(num_rois * num_rois, input_dim)
 
     def forward(self, dynamic_fc, modal_data=None):
-        # dynamic_fc: [B, T, N, N]
-        batch_size, time_steps, _, _ = dynamic_fc.shape
-        
-        # 提取上三角 [B, T, Features]
-        # 这种写法在Loop中可能慢，可以使用向量化操作
-        # dynamic_fc_flat = dynamic_fc[:, :, self.triu_indices[0], self.triu_indices[1]]
-        # 简化：Flatten all [B, T, N*N]
-        x = dynamic_fc.reshape(batch_size, time_steps, -1)
-        
-        # 上三角提取比较繁琐，这里简单用 Linear 降维一下或者直接用 N*N
-        # 为了效率我们先用 embedding layer 降维
-        if not hasattr(self, 'input_proj'):
-             self.input_proj = nn.Linear(90*90, self.input_dim).to(dynamic_fc.device)
-        
-        x = self.input_proj(x)
+        x = self.input_proj(dynamic_fc.flatten(start_dim=2))
         
         # LSTM
         lstm_out, (h_n, c_n) = self.lstm(x)
@@ -278,8 +264,6 @@ class TransformerClassifier(nn.Module):
 
 # 6. GAT (Graph Attention Network)
 # ==================================================================================
-from torch_geometric.nn import GATConv
-
 class GATClassifier(nn.Module):
     """
     Graph Attention Network
@@ -288,12 +272,11 @@ class GATClassifier(nn.Module):
     def __init__(self, num_rois=90, hidden_dim=64, num_classes=2, heads=4, dropout=0.5):
         super(GATClassifier, self).__init__()
         
-        # Multi-head attention
-        self.conv1 = GATConv(num_rois, hidden_dim, heads=heads, dropout=dropout)
-        self.bn1 = nn.BatchNorm1d(hidden_dim * heads)
-        
-        self.conv2 = GATConv(hidden_dim * heads, hidden_dim, heads=1, concat=False, dropout=dropout)
-        self.bn2 = nn.BatchNorm1d(hidden_dim)
+        from torch_geometric.nn import DenseGATConv
+
+        # Register both attention layers before constructing the optimizer.
+        self.dense_gat = DenseGATConv(num_rois, hidden_dim, heads=heads)
+        self.dense_gat2 = DenseGATConv(hidden_dim * heads, hidden_dim, heads=1)
         
         self.fc = nn.Sequential(
             nn.Linear(hidden_dim, 32),
@@ -309,42 +292,9 @@ class GATClassifier(nn.Module):
         else:
             adj = dynamic_fc
 
-        # X = Adjacency itself [B, N, N]
-        x = adj.clone()
-        
-        # GATConv需要 edge_index格式，这里为了简便我们用 DenseGAT如果可用，
-        # 或者为了兼容性，我们手动将全连接稠密图转为 edge_index
-        # 但这对每个batch动态生成很慢。
-        # 这里我们使用简单的近似：将 Dense 矩阵视为特征，仅使用 TopK 边进行聚合，
-        # 或者简化为直接操作：GATConv 支持 dense adjacency in some versions? No.
-        # 我们这里实现一个简化版：每个样本单独过GAT（效率较低但正确）或者使用 DenseGCN 替代
-        # 鉴于 PyG 的 DenseGATConv 还不成熟，我们手写一个简单的 Attention Layer
-    
-        # 简单版 Self-Attention Graph Layer (类似于 GAT)
-        # [B, N, N] * [B, N, N] (Feature) -> Attention
-        
-        # 重新定义为 Dense GCN + Attention
-        # 为避免复杂依赖，这里用 GCN 作为 GAT 的 proxy，或者实现一个简单的 Attention GNN
-        
-        # 实际上，我们可以重用你的 SpatioTemporalExtractor 里的 MultiHeadAttention 思想，但应用在图上
-        return self.gcn_forward_proxy(x, adj)
-
-    def gcn_forward_proxy(self, x, adj):
-        # 这是一个占位，实际应该用 torch_geometric.nn.DenseGATConv
-        # 如果环境支持:
-        try:
-             from torch_geometric.nn import DenseGATConv
-             if not hasattr(self, 'dense_gat'):
-                 self.dense_gat = DenseGATConv(90, 64, heads=4).to(x.device)
-                 self.dense_gat2 = DenseGATConv(64*4, 64, heads=1).to(x.device)
-             
-             x = F.relu(self.dense_gat(x, adj))
-             x = self.dense_gat2(x, adj) 
-             x = x.mean(dim=1)
-             return self.fc(x)
-        except ImportError:
-             # Fallback to GCN if GAT not available
-             return self.fc(torch.zeros(x.size(0), 64).to(x.device))
+        x = F.relu(self.dense_gat(adj, adj))
+        x = self.dense_gat2(x, adj)
+        return self.fc(x.mean(dim=1))
 
 
 # ==================================================================================
@@ -365,9 +315,8 @@ class STGCNBlock(nn.Module):
         
         # 1. GCN: XW * A (Simplified)
         x = self.gcn(x)
-        # Apply Adjacency: [B, C, T, N] x [N, N] -> [B, C, T, N]
-        # Einsum is cleaner:
-        x = torch.einsum('bctn,bnn->bctn', x, A)
+        # Sum over source nodes, retaining the destination node index.
+        x = torch.matmul(x, A.unsqueeze(-3))
         
         # 2. TCN
         x = self.relu(self.tcn(x))
@@ -396,8 +345,10 @@ class STGCNClassifier(nn.Module):
         # [B, T, N, N] -> [B, N, T, N] (Channels=N)
         x = dynamic_fc.permute(0, 3, 1, 2)
         
-        # Adjacency: Mean over time for graph structure [B, N, N]
-        A = dynamic_fc.mean(dim=1)
+        # The loader supplies mean Fisher z before centering each edge across windows.
+        A = dynamic_fc.mean(dim=1) if modal_data is None else modal_data
+        if A.shape != (B, N, N):
+            raise ValueError("ST-GCN adjacency must have shape [batch, num_rois, num_rois]")
         A = F.normalize(A, p=1, dim=2) # Row normalize
         
         x = self.block1(x, A)
@@ -495,8 +446,7 @@ class TCNClassifier(nn.Module):
 
     def forward(self, dynamic_fc, modal_data=None):
         # [B, T, N, N]
-        b, t, n, _ = dynamic_fc.shape
-        x = dynamic_fc.view(b, t, -1).permute(0, 2, 1) # [B, Channels, T]
+        x = dynamic_fc.flatten(start_dim=2).transpose(1, 2)  # [B, Channels, T]
         
         y = self.network(x)
         
@@ -555,14 +505,6 @@ class GINClassifier(nn.Module):
     def __init__(self, num_rois=90, hidden_dim=64, num_classes=2, dropout=0.5):
         super(GINClassifier, self).__init__()
         
-        mlp1 = nn.Sequential(
-            nn.Linear(num_rois, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.BatchNorm1d(hidden_dim) # DenseGINConv applies MLP to nodes, so BN is ok if reshaped, but simpler to omit or use LayerNorm inside
-        )
-        # Fix: MLP output in DenseGINConv is [B, N, Hidden]. 
-        
         self.conv1 = DenseGINConv(
             nn.Sequential(
                 nn.Linear(num_rois, hidden_dim),
@@ -606,6 +548,7 @@ class BiLSTMClassifier(nn.Module):
         super(BiLSTMClassifier, self).__init__()
         input_dim = int(num_rois * (num_rois - 1) / 2)
         self.input_dim = input_dim
+        self.input_proj = nn.Linear(num_rois * num_rois, input_dim)
         
         self.lstm = nn.LSTM(
             input_size=input_dim,
@@ -625,12 +568,7 @@ class BiLSTMClassifier(nn.Module):
         )
         
     def forward(self, dynamic_fc, modal_data=None):
-        batch_size, time_steps, _, _ = dynamic_fc.shape
-        x = dynamic_fc.reshape(batch_size, time_steps, -1)
-        
-        if not hasattr(self, 'input_proj'):
-             self.input_proj = nn.Linear(90*90, self.input_dim).to(dynamic_fc.device)
-        x = self.input_proj(x)
+        x = self.input_proj(dynamic_fc.flatten(start_dim=2))
         
         lstm_out, _ = self.lstm(x)
         # Concat last step of forward and first step of backward?
@@ -649,6 +587,7 @@ class GRUClassifier(nn.Module):
         super(GRUClassifier, self).__init__()
         input_dim = int(num_rois * (num_rois - 1) / 2)
         self.input_dim = input_dim
+        self.input_proj = nn.Linear(num_rois * num_rois, input_dim)
         
         self.gru = nn.GRU(
             input_size=input_dim,
@@ -666,12 +605,7 @@ class GRUClassifier(nn.Module):
         )
         
     def forward(self, dynamic_fc, modal_data=None):
-        batch_size, time_steps, _, _ = dynamic_fc.shape
-        x = dynamic_fc.reshape(batch_size, time_steps, -1)
-        
-        if not hasattr(self, 'input_proj'):
-             self.input_proj = nn.Linear(90*90, self.input_dim).to(dynamic_fc.device)
-        x = self.input_proj(x)
+        x = self.input_proj(dynamic_fc.flatten(start_dim=2))
         
         gru_out, _ = self.gru(x)
         last_step = gru_out[:, -1, :]

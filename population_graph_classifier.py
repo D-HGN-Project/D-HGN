@@ -198,9 +198,9 @@ class SimplifiedPopulationClassifier(nn.Module):
     """
     
     def __init__(self,
-                 input_dim=256,
-                 hidden_dim=128,
-                 num_layers=4,
+                 input_dim=192,
+                 hidden_dim=96,
+                 num_layers=3,
                  num_classes=2,
                  dropout=0.3):
         super(SimplifiedPopulationClassifier, self).__init__()
@@ -230,14 +230,10 @@ class SimplifiedPopulationClassifier(nn.Module):
         self.dropout = dropout
         
     def forward(self, node_features, adj_matrix):
-        """
-        Args:
-            node_features: [n_subjects, input_dim]
-            adj_matrix: [n_subjects, n_subjects] 邻接矩阵
-            
-        Returns:
-            logits: [n_subjects, num_classes]
-        """
+        return self.classifier(self.encode(node_features, adj_matrix))
+
+    def encode(self, node_features, adj_matrix):
+        """Return fused graph representations before the classification head."""
         # 归一化邻接矩阵（添加自环）
         adj_norm = self._normalize_adjacency(adj_matrix)
         
@@ -261,12 +257,7 @@ class SimplifiedPopulationClassifier(nn.Module):
         
         # 多尺度融合
         weights = F.softmax(self.fusion_weights, dim=0)
-        fused = sum(w * feat for w, feat in zip(weights, layer_outputs))
-        
-        # 分类
-        logits = self.classifier(fused)
-        
-        return logits
+        return sum(w * feat for w, feat in zip(weights, layer_outputs))
     
     def _normalize_adjacency(self, adj):
         """
@@ -279,14 +270,14 @@ class SimplifiedPopulationClassifier(nn.Module):
             adj_norm: [n, n] 归一化邻接矩阵
         """
         # 添加自环
-        adj = adj + torch.eye(adj.size(0), device=adj.device)
+        adj = adj + torch.eye(adj.size(0), device=adj.device, dtype=adj.dtype)
         
         # 计算度矩阵
         degree = adj.sum(dim=1)
         
         # D^(-1/2)
-        degree_inv_sqrt = torch.pow(degree, -0.5)
-        degree_inv_sqrt[torch.isinf(degree_inv_sqrt)] = 0.
+        # Nonnegative weights and the added unit loop give every node degree >= 1.
+        degree_inv_sqrt = degree.rsqrt()
         
         # D^(-1/2) * A * D^(-1/2)
         adj_norm = degree_inv_sqrt.unsqueeze(1) * adj * degree_inv_sqrt.unsqueeze(0)
@@ -300,7 +291,7 @@ if __name__ == "__main__":
     
     # 模拟数据
     n_subjects = 10
-    input_dim = 256
+    input_dim = 192
     
     node_features = torch.randn(n_subjects, input_dim)
     adj_matrix = torch.rand(n_subjects, n_subjects)

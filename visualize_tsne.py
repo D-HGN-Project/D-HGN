@@ -14,22 +14,6 @@ from gpu_utils import setup_gpu
 CKPT_DIR = 'checkpoints/dhgn'
 TASK = 'EMCI_vs_CN'
 
-# 模型配置 - 与 train_dhgn.py 中的 TASK_CONFIGS['EMCI_vs_CN'] 保持一致
-MODEL_CONFIG = {
-    'num_rois': 90,
-    'num_windows': 71,
-    'num_classes': 2,
-    'spatial_hidden_dim': 48,
-    'temporal_hidden_dim': 192,
-    'st_output_dim': 192,
-    'use_sc': True,
-    'sc_hidden_dim': 96,
-    'sc_output_dim': 48,
-    'population_hidden_dim': 96,
-    'num_gnn_layers': 3,
-    'dropout': 0.4
-}
-
 def extract_embeddings(model, dynamic_fc, sc_matrix, device, batch_size=16):
     """提取模型学到的特征表示"""
     model.eval()
@@ -56,11 +40,11 @@ def main():
     dynamic_fc, sc_matrix, labels, _ = loader.load_all_data(groups=['EMCI', 'CN'])
     
     print(f"✅ 数据形状: DFC={dynamic_fc.shape}, SC={sc_matrix.shape}")
-    print(f"   标签分布: EMCI={np.sum(labels==0)}, CN={np.sum(labels==1)}")
+    print(f"   标签分布: EMCI={np.sum(labels==1)}, CN={np.sum(labels==0)}")
     
     # 2. 加载训练好的模型（使用 Fold 0 作为代表）
     print(f"\n🔧 加载模型...")
-    model = create_dhgn_model(config=MODEL_CONFIG).to(device)
+    model = create_dhgn_model().to(device)
     
     # 尝试加载最佳 Fold
     import glob
@@ -90,8 +74,8 @@ def main():
     # 绘制原始特征 PCA 图
     plt.style.use('seaborn-v0_8-whitegrid')
     fig_raw, ax_raw = plt.subplots(1, 1, figsize=(10, 8))
-    label_map = {0: 'EMCI', 1: 'CN'}
-    colors = {0: '#ff7f0e', 1: '#1f77b4'}
+    label_map = {0: 'CN', 1: 'EMCI'}
+    colors = {0: '#1f77b4', 1: '#ff7f0e'}
     for lbl in [0, 1]:
         mask = labels == lbl
         ax_raw.scatter(pca_raw_result[mask, 0], pca_raw_result[mask, 1],
@@ -128,10 +112,6 @@ def main():
     print(f"\n🎨 生成可视化...")
     plt.style.use('seaborn-v0_8-whitegrid')
     fig, ax = plt.subplots(1, 1, figsize=(10, 8))
-    
-    # 颜色: EMCI=橙色, CN=蓝色
-    label_map = {0: 'EMCI', 1: 'CN'}
-    colors = {0: '#ff7f0e', 1: '#1f77b4'}
     
     for lbl in [0, 1]:
         mask = labels == lbl
