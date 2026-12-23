@@ -120,6 +120,8 @@ python train_modality_comparison.py --data_root ./data --delta "$DHGN_DELTA" --c
 
 ### Matched Schaefer-200 comparison
 
+We trained the AAL90 model on a single NVIDIA GeForce RTX 3090 GPU and the Schaefer-200 model on a single NVIDIA A100 GPU (80 GB).
+
 Prepare the seven-network Schaefer-200 parcellation separately for both modalities, with the same participant and parcel ordering. The training code starts from regional data. Image registration, parcellation and tractography are upstream steps. `--reference_root` checks each group's subject IDs and order against the AAL90 CSVs before training.
 
 ```bash
