@@ -232,33 +232,31 @@ class SimplifiedPopulationClassifier(nn.Module):
     def forward(self, node_features, adj_matrix):
         return self.classifier(self.encode(node_features, adj_matrix))
 
-    def encode(self, node_features, adj_matrix):
-        """Return fused graph representations before the classification head."""
-        # 归一化邻接矩阵（添加自环）
-        adj_norm = self._normalize_adjacency(adj_matrix)
-        
-        layer_outputs = []
-        x = node_features
-        
-        # 逐层传播
-        for i in range(self.num_layers):
-            # 图卷积: A * X * W
-            x = torch.mm(adj_norm, x)  # 聚合邻居特征
-            x = self.gnn_layers[i](x)  # 线性变换
-            x = self.bns[i](x)
-            x = F.relu(x, inplace=True)
-            
-            # 残差连接
-            if i > 0:
-                x = x + 0.7 * layer_outputs[-1]
-            
-            x = F.dropout(x, p=self.dropout, training=self.training)
-            layer_outputs.append(x)
-        
-        # 多尺度融合
+    def update_layer(self, i, messages, previous):
+        """Shared update for the full population and one incoming query row."""
+        x = F.relu(self.bns[i](self.gnn_layers[i](messages)), inplace=True)
+        if i > 0:
+            x = x + 0.7 * previous
+        return F.dropout(x, p=self.dropout, training=self.training)
+
+    def fuse(self, layer_outputs):
         weights = F.softmax(self.fusion_weights, dim=0)
         return sum(w * feat for w, feat in zip(weights, layer_outputs))
-    
+
+    def propagate(self, node_features, adj_matrix):
+        """Preserve layer boundaries so an external query can read frozen states."""
+        adj_norm = self._normalize_adjacency(adj_matrix)
+        outputs = []
+        x = node_features
+        for i in range(self.num_layers):
+            x = self.update_layer(i, torch.mm(adj_norm, x), x)
+            outputs.append(x)
+        return outputs
+
+    def encode(self, node_features, adj_matrix):
+        """Return fused graph representations before the classification head."""
+        return self.fuse(self.propagate(node_features, adj_matrix))
+
     def _normalize_adjacency(self, adj):
         """
         对称归一化邻接矩阵: D^(-1/2) * A * D^(-1/2)

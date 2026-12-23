@@ -85,21 +85,33 @@ def prepare(args):
         reference_root=args.reference_root,
     )
     args.delta, args.clip = loader.delta, loader.clip
-    if np.bincount(labels, minlength=2).min() < args.n_folds:
+    splits = make_splits(loader, labels, args.n_folds, args.split_seed)
+    device = setup_gpu(use_cpu=args.use_cpu, gpu_id=args.gpu_id)
+    return loader, dynamic, sc, labels, splits, device
+
+
+def make_splits(loader, labels, n_folds, split_seed):
+    """Replay the same train/validation/test rows for training and external inference."""
+    if np.bincount(labels, minlength=2).min() < n_folds:
         raise ValueError("Every test fold must contain both classes for ROC AUC")
 
     # Split once. All models and training seeds reuse exactly these indices.
     splits = []
-    outer = loader.data_split(labels, n_folds=args.n_folds, random_state=args.split_seed)
+    outer = loader.data_split(labels, n_folds=n_folds, random_state=split_seed)
     for dev, test in outer:
         train, val = train_test_split(
-            dev, test_size=0.10, stratify=labels[dev], random_state=args.split_seed
+            dev, test_size=0.10, stratify=labels[dev], random_state=split_seed
         )
         if np.unique(labels[val]).size != 2 or np.unique(labels[train]).size != 2:
             raise ValueError("Both classes are required in each training and validation split")
         splits.append((train, val, test))
-    device = setup_gpu(use_cpu=args.use_cpu, gpu_id=args.gpu_id)
-    return loader, dynamic, sc, labels, splits, device
+    return splits
+
+
+def checkpoint_path(directory, seed, fold):
+    """One selected state dict per training seed and zero-based outer fold."""
+    seed_dir = directory if seed == 42 else directory / f"seed_{seed}"
+    return seed_dir / f"fold_{fold}_best.pth"
 
 
 def set_seed(seed):
@@ -192,9 +204,8 @@ def evaluate(task, labels, splits, args, directory, *, validation_only=False):
                 train_y = torch.as_tensor(labels[train], dtype=torch.long, device=task.device)
                 path = None
                 if not validation_only:
-                    seed_dir = directory if seed == 42 else directory / f"seed_{seed}"
-                    seed_dir.mkdir(parents=True, exist_ok=True)
-                    path = seed_dir / f"fold_{fold}_best.pth"
+                    path = checkpoint_path(directory, seed, fold)
+                    path.parent.mkdir(parents=True, exist_ok=True)
                 best_epoch, best_auc, best_acc, last_epoch = fit(
                     task, model, train, train_y, val, labels[val], args, path
                 )

@@ -26,6 +26,9 @@ D-HGN/
 ├── population_baselines.py        # Population graph reference models
 ├── training.py                    # Shared split, selection and metric routines
 ├── train_sensitivity.py           # Validation-only K and window sweeps
+├── evaluate_mind.py              # External MiND evaluation and paired score audit
+├── mind_inference.py             # Frozen ADNI graph and one-way queries
+├── mind_data.py                  # MiND regional time series and paired connectivity
 ├── train_dhgn.py                   # Main D-HGN training script
 ├── train_baseline.py               # Baseline model training script
 ├── train_ablation.py               # Ablation study script
@@ -131,6 +134,56 @@ python train_dhgn.py --data_root ./data_schaefer200 --reference_root ./data \
 ```
 
 The default input here is precomputed dFC. Add `--bold` for regional time series. The structural input has 40,000 entries and the temporal projection has 25,600 features per window.
+
+### MiND external evaluation
+
+[**evaluate_mind.py**](evaluate_mind.py) implements the independent AAL90 evaluation with existing full D-HGN checkpoints. It does not fit a model or select settings on MiND. The code describes the evaluation procedure. It contains no participant records, weights or historical predictions.
+
+#### Inputs
+
+- Use the **original ADNI data, group order and CSV row order** from training. Point `--run_dir` to the main run directory containing `fold_metrics.csv` and all 15 selected state dicts. Keep its `EMCI_vs_CN` or `CN_vs_EMCI` path component. Seed 42 uses `fold_0_best.pth` through `fold_4_best.pth` in this directory. Seeds 123 and 2024 use their respective `seed_123/` and `seed_2024/` subdirectories.
+- The entry point reads the ADNI input type, normalization parameters and split seed from the run, reuses the training split routine and checks the fold sizes. Counts alone cannot establish participant identity. Use the same scikit-learn version and pass `--reference_root` with an archived copy of the original ADNI CSVs to check subject order.
+- Supply a **final, quality-controlled** MiND CSV with one matched resting-state and diffusion MRI pair per participant from the same visit. Paths are relative to the CSV unless absolute. Labels are `CN` and `MCI`. The latter is the external positive class. Use the same AAL90 ordering and structural edge definition as for ADNI. Point `sc` explicitly to the structural MAT file with a `connectivity` matrix. The manifest also accepts `ID` and `QSDR_SC` as aliases for `participant_id` and `sc`.
+
+Example header and illustrative paths for existing dFC matrices:
+
+```csv
+participant_id,group,dfc,sc
+example01,CN,example01/dFC.mat,example01/SC_QSDR_pass.mat
+example02,MCI,example02/dFC.mat,example02/SC_QSDR_pass.mat
+```
+
+Use exactly one functional format throughout a manifest. [mind_data.py](mind_data.py) supports these alternatives:
+
+| CSV column(s) | Input and processing |
+| --- | --- |
+| `dfc` | Precomputed, unstandardized Fisher-z matrices in `dFC.mat` (key `DFC`, shape `[71,90,90]`), already on the 3 s grid. No resampling. |
+| `native_tr2` | A `native_TR2.mat` file with cleaned and filtered `TS` of shape `[230,90]` at a 2 s interval. Only `TS` is read. No second frame removal or filtering. |
+| `bold`, `confounds` | A regional BOLD NPY array `[240,90]` at TR 2 s and a separate NPY array `[230,26]` (WM, CSF, Friston-24 aligned to the retained frames). Discard the first ten BOLD volumes, regress the confounds, intercept and linear trend, then apply a zero-phase 0.01–0.10 Hz band-pass filter. |
+
+Both time-series paths resample the cleaned **regional signals** from 2 s to 3 s with `resample_poly(up=2, down=3, padtype="line")`. They retain the first 130 samples and compute 71 Fisher-z Pearson matrices using 60 samples per window (180 s) and a one-sample stride (3 s). All paths use the ADNI loader's participant-wise standardization and clipping. Spatial preprocessing, tractography, clinical grouping and cohort QC are upstream steps.
+
+#### Frozen reference and scoring
+
+```bash
+python evaluate_mind.py --data_root ./data --run_dir ./checkpoints/dhgn/EMCI_vs_CN \
+  --mind_csv ./data/mind/selected.csv --expect_mind_counts \
+  --output_dir ./analysis_results/mind --gpu_id 0
+```
+
+`--expect_mind_counts` requires 55 CN and 41 MCI. Use a fresh output directory for each evaluation. The ADNI reference always requires 114 CN and 104 eMCI. `--batch_size` controls ADNI feature extraction only. Use `--use_cpu` for CPU inference.
+
+[**FrozenADNIReference**](mind_inference.py) builds the symmetrized **218-node** reference once per checkpoint in evaluation mode. Validation and test nodes can influence the cached ADNI states. Only the current fold's **training nodes** are eligible as direct neighbors of a query. Each query selects the ten largest nonnegative structural embedding cosine similarities. Each layer reads the corresponding frozen reference layer inputs and the query's own state.
+
+For a selected neighbor, let `w_qj` be its nonnegative cosine similarity and `d_j^R` its frozen degree including a unit self-loop. The query uses `d_q = 1 + sum_j w_qj`, incoming weights `a_qj = w_qj / sqrt(d_q * d_j^R)` and self-weight `b_q = 1 / d_q`. Unselected weights are zero. There are no reverse messages or links between queries. If all ten weights are zero the query receives only its own state.
+
+For each seed, the score is the arithmetic mean of the five positive-class probabilities. Only classification applies the threshold of 0.50. ROC AUC compares unrounded means using strict wins and exact equality, with half credit for ties. No tolerance, binning or hard voting is used.
+
+| Output | Contents |
+| --- | --- |
+| `mind_by_seed.csv` | Confusion counts, classification metrics, balanced accuracy, AUC, wins, ties, losses, pair totals, tie fractions, unique scores and endpoint counts. The 55/41 cohort gives 2,255 pairs per seed. |
+| `mind_summary.csv` | Mean and sample SD across the three seed estimates. Percentile 95% intervals use 10,000 stratified participant bootstrap draws (seed 42), keeping a participant's three scores together and all models fixed. |
+| `mind_probabilities.csv` | Optional with `--save_scores`. Private per-participant audit file with one-based manifest row (excluding header), seed, five fold probabilities, ensemble score and thresholded prediction. Keep it and the manifests outside version control. |
 
 ## Baselines
 
